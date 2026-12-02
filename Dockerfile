@@ -1,15 +1,7 @@
-FROM docker.friedmicro-lab.org/base AS build
-
-WORKDIR /app
-
-COPY go.mod go.sum ./
-COPY main.go ./
-
-RUN go mod download && \
-    go build -o /opt/automationstate .
-
 FROM docker.friedmicro-lab.org/base-slim
-COPY --from=build /opt/automationstate /opt/automationstate
+ARG ARTIFACT_PREFIX=""
+ADD http://venom-artifacts.s3.friedmicro-lab.org/${ARTIFACT_PREFIX}automationstate/automationstate/artifact.tar.gz /artifact.tar.gz
+RUN tar xzf /artifact.tar.gz -C / && rm /artifact.tar.gz && mv /automationstate /opt/automationstate
 
 EXPOSE 10000
 CMD ["/opt/automationstate"]

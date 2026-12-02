@@ -1,14 +1,16 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/go-sql-driver/mysql"
 )
@@ -43,7 +45,8 @@ func loadConfig() config {
 }
 
 func (c config) dsn() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4",
+	return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s?parseTime=true&charset=utf8mb4"+
+		"&timeout=10s&readTimeout=30s&writeTimeout=30s",
 		c.dbUser, c.dbPass, c.dbHost, c.dbPort, c.dbName)
 }
 
@@ -57,7 +60,7 @@ type stateStore struct {
 	table string
 }
 
-func (s *stateStore) ensureTable() error {
+func (s *stateStore) ensureTable(ctx context.Context) error {
 	create := fmt.Sprintf(
 		`CREATE TABLE IF NOT EXISTS %s (
 			state_key   VARCHAR(255) NOT NULL PRIMARY KEY,
@@ -65,7 +68,7 @@ func (s *stateStore) ensureTable() error {
 			updated_at  TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 		s.table)
-	_, err := s.db.Exec(create)
+	_, err := s.db.ExecContext(ctx, create)
 	return err
 }
 
@@ -113,13 +116,28 @@ func (s *server) applyPost(w http.ResponseWriter, r *http.Request) bool {
 		StateKey   string          `json:"state_key"`
 		StateValue json.RawMessage `json:"state_value"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	const maxBodyBytes = 1 << 20
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err := dec.Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w,
+				fmt.Sprintf("request body too large: limit is %d bytes", maxBodyBytes),
+				http.StatusRequestEntityTooLarge)
+			return false
+		}
 		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
 		return false
 	}
 	if body.StateKey == "" {
 		http.Error(w, "state_key is required", http.StatusBadRequest)
+		return false
+	}
+	const maxKeyLen = 255
+	if n := utf8.RuneCountInString(body.StateKey); n > maxKeyLen {
+		http.Error(w,
+			fmt.Sprintf("state_key is too long: %d characters, limit is %d", n, maxKeyLen),
+			http.StatusBadRequest)
 		return false
 	}
 	if len(body.StateValue) == 0 {
@@ -145,7 +163,9 @@ func (s *server) writeState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
+	if _, err := w.Write(data); err != nil {
+		log.Printf("write state response: %v", err)
+	}
 }
 
 func main() {
@@ -169,8 +189,18 @@ func main() {
 	http.HandleFunc("/", srv.handle)
 	log.Printf("automationstate listening on %s (db %s:%s/%s, table %s)",
 		cfg.addr, cfg.dbHost, cfg.dbPort, cfg.dbName, cfg.table)
-	if err := http.ListenAndServe(cfg.addr, nil); err != nil {
+	if err := newHTTPServer(cfg.addr).ListenAndServe(); err != nil {
 		log.Fatalf("server error: %v", err)
+	}
+}
+
+func newHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 }
 
@@ -178,11 +208,16 @@ func waitReady(db *sql.DB, st *stateStore, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		if err := db.Ping(); err == nil {
-			return st.ensureTable()
-		} else {
-			lastErr = err
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		err := db.PingContext(ctx)
+		if err == nil {
+			err = st.ensureTable(ctx)
 		}
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
 		if time.Now().After(deadline) {
 			return fmt.Errorf("db unreachable for %s: %w", timeout, lastErr)
 		}
